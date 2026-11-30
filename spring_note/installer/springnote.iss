@@ -26,7 +26,7 @@
 #endif
 #define VCRedistFileName "VC_redist.x64.exe"
 #define VCRedistSource AddBackslash(SourcePath) + "prerequisites\" + VCRedistFileName
-#define VCRedistVersion "14.51.36247.0"
+#define VCRedistVersion "14.52.37029.0"
 #if GetVersionNumbersString(VCRedistSource) != VCRedistVersion
   #error "Unexpected VC++ Redistributable version."
 #endif
@@ -87,8 +87,8 @@ Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: CanLaun
 const
   VCRuntimeRegistryKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
   RequiredVCRuntimeMajor = 14;
-  RequiredVCRuntimeMinor = 51;
-  RequiredVCRuntimeBuild = 36247;
+  RequiredVCRuntimeMinor = 52;
+  RequiredVCRuntimeBuild = 37029;
 
 var
   VCRuntimeRestartRequired: Boolean;
