@@ -15,6 +15,9 @@ const STRUCTURED_NOTE_PURPOSE: &str = "home_structured_note";
 const GLOBAL_SIGN_PURPOSE: &str = "global_sign";
 /// 老接口多数模型不返回函数调用 id,解析时用此前缀生成占位 id;占位 id 不会回传给 API。
 const GENERATED_CALL_ID_PREFIX: &str = "gemini_call_";
+/// Gemini 3+ 在多轮工具调用时强制校验首个 functionCall part 上的 thoughtSignature;
+/// 对于历史遗留或从其他供应商切换过来的无签名工具调用,按官方文档回退为跳过校验标记。
+const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
 
 pub async fn chat(request: &AiChatRequest) -> Result<AiTextResult, String> {
     let url = generate_content_url(&request.provider, &request.model.model_id);
@@ -335,7 +338,7 @@ pub fn build_memory_tool_body(request: &MemoryToolChatRequest, system_prompt: &s
         "systemInstruction": {
             "parts": [{"text": system_prompt}]
         },
-        "contents": memory_contents(&request.messages),
+        "contents": memory_contents(&request.messages, &request.model.model_id),
         "tools": gemini_memory_tools(),
         "toolConfig": {
             "functionCallingConfig": {"mode": "AUTO"}
@@ -391,7 +394,7 @@ fn uses_thinking_level(model_id: &str) -> bool {
 /// 无法解析(如 *-latest 别名)时返回 None,按更早模型处理。
 fn gemini_major_version(model_id: &str) -> Option<u32> {
     let id = model_id.to_ascii_lowercase();
-    let id = id.trim_start_matches("models/");
+    let id = id.rsplit('/').next().unwrap_or(&id);
     let rest = id
         .strip_prefix("gemini-")
         .or_else(|| id.strip_prefix("gemini"))?;
@@ -445,9 +448,11 @@ fn normalize_thinking_level(model_id: &str, effort: &str) -> &'static str {
 /// 把应用内消息历史转成老接口 contents。
 /// functionResponse 按名称匹配调用,name 从前一条 assistant 消息的工具调用中按 call_id 反查;
 /// 连续的 tool 消息合并为同一个 user content 的多个 functionResponse parts。
-/// 思考摘要/thoughtSignature 无法在历史中保存与带回,按老接口惯例省略;
-/// Gemini 3 模型在无签名时可能拒绝含 functionCall 的历史,这是老接口的已知限制。
-fn memory_contents(messages: &[AiChatMessage]) -> Vec<Value> {
+/// 若工具调用携带了 thoughtSignature,则在对应 functionCall 的同级 part 上原样回传;
+/// 若目标模型为 Gemini 3+ 且历史工具调用缺失签名(如旧版本记录或跨模型切换),
+/// 按官方规范在首个 functionCall part 上填充 skip_thought_signature_validator。
+fn memory_contents(messages: &[AiChatMessage], model_id: &str) -> Vec<Value> {
+    let requires_thought_signature = uses_thinking_level(model_id);
     let mut contents = Vec::new();
     let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
     let mut index = 0;
@@ -459,7 +464,7 @@ fn memory_contents(messages: &[AiChatMessage]) -> Vec<Value> {
                 if !message.content.trim().is_empty() {
                     parts.push(json!({"text": message.content}));
                 }
-                for tool_call in &message.tool_calls {
+                for (call_index, tool_call) in message.tool_calls.iter().enumerate() {
                     tool_names_by_id.insert(tool_call.id.clone(), tool_call.name.clone());
                     let mut call = json!({
                         "name": tool_call.name,
@@ -470,7 +475,14 @@ fn memory_contents(messages: &[AiChatMessage]) -> Vec<Value> {
                     {
                         call["id"] = json!(tool_call.id);
                     }
-                    parts.push(json!({"functionCall": call}));
+                    let mut part = json!({"functionCall": call});
+                    let signature = tool_call.thought_signature.trim();
+                    if !signature.is_empty() {
+                        part["thoughtSignature"] = json!(signature);
+                    } else if call_index == 0 && requires_thought_signature {
+                        part["thoughtSignature"] = json!(SKIP_THOUGHT_SIGNATURE_VALIDATOR);
+                    }
+                    parts.push(part);
                 }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
@@ -481,16 +493,19 @@ fn memory_contents(messages: &[AiChatMessage]) -> Vec<Value> {
                 let mut parts = Vec::new();
                 while index < messages.len() && messages[index].role == "tool" {
                     let tool = &messages[index];
+                    let call_id = tool.tool_call_id.trim();
                     let name = tool_names_by_id
-                        .get(tool.tool_call_id.trim())
+                        .get(call_id)
                         .cloned()
                         .unwrap_or_default();
-                    parts.push(json!({
-                        "functionResponse": {
-                            "name": name,
-                            "response": tool_response_object(&tool.content)
-                        }
-                    }));
+                    let mut response = json!({
+                        "name": name,
+                        "response": tool_response_object(&tool.content)
+                    });
+                    if !call_id.is_empty() && !call_id.starts_with(GENERATED_CALL_ID_PREFIX) {
+                        response["id"] = json!(call_id);
+                    }
+                    parts.push(json!({"functionResponse": response}));
                     index += 1;
                 }
                 contents.push(json!({"role": "user", "parts": parts}));
@@ -723,12 +738,25 @@ fn parts_text(parts: &[Value], thought: bool) -> String {
         .join(separator)
 }
 
-/// 提取 parts 中的 functionCall;args 序列化为 JSON 字符串,缺失 id 时生成占位 id。
+/// 读取单个 part 上的 thoughtSignature(同时兼容代理可能转换的下划线命名 thought_signature)。
+fn part_thought_signature(part: &Value) -> Option<&str> {
+    part.get("thoughtSignature")
+        .or_else(|| part.get("thought_signature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sig| !sig.is_empty())
+}
+
+/// 提取 parts 中的 functionCall 与同级 thoughtSignature;args 序列化为 JSON 字符串,缺失 id 时生成占位 id。
 fn parts_tool_calls(parts: &[Value], generated_call_ids: &mut usize) -> Vec<AiToolCall> {
-    parts
+    let mut tool_calls: Vec<AiToolCall> = parts
         .iter()
-        .filter_map(|part| part.get("functionCall"))
-        .map(|call| {
+        .filter_map(|part| {
+            let call = part.get("functionCall")?;
+            let thought_signature = part_thought_signature(part).unwrap_or("").to_string();
+            Some((call, thought_signature))
+        })
+        .map(|(call, thought_signature)| {
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
@@ -749,10 +777,39 @@ fn parts_tool_calls(parts: &[Value], generated_call_ids: &mut usize) -> Vec<AiTo
                     .get("args")
                     .map(|args| serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string()))
                     .unwrap_or_else(|| "{}".to_string()),
+                thought_signature,
             }
         })
         .filter(|tool_call| !tool_call.name.is_empty())
-        .collect()
+        .collect();
+
+    // 兜底:若上游把 thoughtSignature 拆放在紧随 functionCall 之后的空文本 part 中,补挂到首个工具调用上。
+    if !tool_calls.is_empty()
+        && tool_calls
+            .iter()
+            .all(|call| call.thought_signature.is_empty())
+    {
+        if let Some(sig) = parts.iter().find_map(|part| {
+            let is_thought = part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let text_empty = part
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty();
+            if part.get("functionCall").is_none() && !is_thought && text_empty {
+                part_thought_signature(part)
+            } else {
+                None
+            }
+        }) {
+            tool_calls[0].thought_signature = sig.to_string();
+        }
+    }
+
+    tool_calls
 }
 
 /// 组装非 2xx 响应的错误文本;优先提取 API 返回的错误消息,
@@ -817,13 +874,27 @@ fn apply_gemini_stream_chunk(
             .get("thought")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if let Some(text) = part.get("text").and_then(Value::as_str) {
+        let text = part.get("text").and_then(Value::as_str);
+        if let Some(text) = text {
             if is_thought {
                 delta.reasoning_delta.push_str(text);
                 accumulator.reasoning_content.push_str(text);
             } else {
                 delta.content_delta.push_str(text);
                 accumulator.content.push_str(text);
+            }
+        }
+        // 兜底:部分代理/流式响应可能把 thoughtSignature 放在 functionCall 之后的空 part 中。
+        if !is_thought
+            && text.unwrap_or("").is_empty()
+            && !accumulator.tool_calls.is_empty()
+            && accumulator
+                .tool_calls
+                .iter()
+                .all(|call| call.thought_signature.is_empty())
+        {
+            if let Some(sig) = part_thought_signature(&part) {
+                accumulator.tool_calls[0].thought_signature = sig.to_string();
             }
         }
     }
@@ -1454,6 +1525,7 @@ mod tests {
                 id: "gemini_call_1".to_string(),
                 name: "keyword_search".to_string(),
                 arguments: "{\"keywords\":[\"nacos\"]}".to_string(),
+                thought_signature: String::new(),
             }],
         });
         request.messages.push(AiChatMessage {
@@ -1471,7 +1543,7 @@ mod tests {
             tool_calls: vec![],
         });
 
-        let contents = memory_contents(&request.messages);
+        let contents = memory_contents(&request.messages, &request.model.model_id);
         assert_eq!(contents.len(), 4);
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[1]["role"], "model");
@@ -1480,12 +1552,104 @@ mod tests {
         assert_eq!(call["args"]["keywords"][0], "nacos");
         // 应用内生成的占位 id 不回传给 API。
         assert!(call.get("id").is_none());
+        assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
         assert_eq!(contents[2]["role"], "user");
         let response = &contents[2]["parts"][0]["functionResponse"];
         assert_eq!(response["name"], "keyword_search");
+        assert!(response.get("id").is_none());
         assert_eq!(response["response"]["results"], json!([]));
         assert_eq!(contents[3]["role"], "model");
         assert_eq!(contents[3]["parts"][0]["text"], "没有相关记录。");
+    }
+
+    #[test]
+    fn preserves_thought_signature_on_function_call_parts() {
+        let mut request = memory_request();
+        request.model.model_id = "gemini-3-flash-preview".to_string();
+        request.messages.push(AiChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            reasoning_content: "读取月报".to_string(),
+            tool_call_id: String::new(),
+            tool_calls: vec![
+                AiToolCall {
+                    id: "fc_1".to_string(),
+                    name: "read_month_report".to_string(),
+                    arguments: "{\"month\":\"2026-10\"}".to_string(),
+                    thought_signature: "sig_turn_1".to_string(),
+                },
+                AiToolCall {
+                    id: "fc_2".to_string(),
+                    name: "read_month_report".to_string(),
+                    arguments: "{\"month\":\"2026-09\"}".to_string(),
+                    thought_signature: String::new(),
+                },
+            ],
+        });
+        request.messages.push(AiChatMessage {
+            role: "tool".to_string(),
+            content: "{\"report\":\"oct\"}".to_string(),
+            reasoning_content: String::new(),
+            tool_call_id: "fc_1".to_string(),
+            tool_calls: vec![],
+        });
+        request.messages.push(AiChatMessage {
+            role: "tool".to_string(),
+            content: "{\"report\":\"sep\"}".to_string(),
+            reasoning_content: String::new(),
+            tool_call_id: "fc_2".to_string(),
+            tool_calls: vec![],
+        });
+
+        let contents = memory_contents(&request.messages, &request.model.model_id);
+        let model_parts = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts[0]["thoughtSignature"], "sig_turn_1");
+        assert_eq!(model_parts[0]["functionCall"]["id"], "fc_1");
+        // 并行调用中第二个 functionCall 原样不带签名。
+        assert!(model_parts[1].get("thoughtSignature").is_none());
+        assert_eq!(model_parts[1]["functionCall"]["id"], "fc_2");
+        let response_parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(response_parts[0]["functionResponse"]["id"], "fc_1");
+        assert_eq!(response_parts[1]["functionResponse"]["id"], "fc_2");
+    }
+
+    #[test]
+    fn adds_skip_thought_signature_validator_for_gemini_3_legacy_tool_calls() {
+        let mut request = memory_request();
+        request.messages.push(AiChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            reasoning_content: String::new(),
+            tool_call_id: String::new(),
+            tool_calls: vec![
+                AiToolCall {
+                    id: "gemini_call_1".to_string(),
+                    name: "read_month_report".to_string(),
+                    arguments: "{\"month\":\"2026-10\"}".to_string(),
+                    thought_signature: String::new(),
+                },
+                AiToolCall {
+                    id: "gemini_call_2".to_string(),
+                    name: "read_daily_note".to_string(),
+                    arguments: "{\"date\":\"2026-10-01\"}".to_string(),
+                    thought_signature: String::new(),
+                },
+            ],
+        });
+
+        // Gemini 3+ 缺失历史签名时，仅在首个 functionCall part 填充官方跳过校验标记。
+        let gemini3_contents = memory_contents(&request.messages, "gemini-3-pro-preview");
+        let gemini3_parts = gemini3_contents[1]["parts"].as_array().unwrap();
+        assert_eq!(
+            gemini3_parts[0]["thoughtSignature"],
+            SKIP_THOUGHT_SIGNATURE_VALIDATOR
+        );
+        assert!(gemini3_parts[1].get("thoughtSignature").is_none());
+
+        // Gemini 2.5 缺失签名时不注入该标记。
+        let gemini25_contents = memory_contents(&request.messages, "gemini-2.5-flash");
+        let gemini25_parts = gemini25_contents[1]["parts"].as_array().unwrap();
+        assert!(gemini25_parts[0].get("thoughtSignature").is_none());
     }
 
     #[test]
@@ -1527,12 +1691,32 @@ mod tests {
     #[test]
     fn keeps_api_provided_function_call_id() {
         let parts = vec![json!({
-            "functionCall": {"id": "fc_1", "name": "get_weather", "args": {"city": "Boston"}}
+            "functionCall": {"id": "fc_1", "name": "get_weather", "args": {"city": "Boston"}},
+            "thoughtSignature": "sig_fc_1"
         })];
         let mut generated_call_ids = 0;
         let tool_calls = parts_tool_calls(&parts, &mut generated_call_ids);
         assert_eq!(tool_calls[0].id, "fc_1");
+        assert_eq!(tool_calls[0].thought_signature, "sig_fc_1");
         assert_eq!(generated_call_ids, 0);
+    }
+
+    #[test]
+    fn extracts_thought_signature_from_snake_case_and_trailing_part() {
+        let snake_parts = vec![json!({
+            "functionCall": {"name": "read_month_report", "args": {"month": "2026-10"}},
+            "thought_signature": "sig_snake"
+        })];
+        let mut generated = 0;
+        let calls = parts_tool_calls(&snake_parts, &mut generated);
+        assert_eq!(calls[0].thought_signature, "sig_snake");
+
+        let split_parts = vec![
+            json!({"functionCall": {"name": "read_month_report", "args": {"month": "2026-10"}}}),
+            json!({"text": "", "thoughtSignature": "sig_split"}),
+        ];
+        let calls = parts_tool_calls(&split_parts, &mut generated);
+        assert_eq!(calls[0].thought_signature, "sig_split");
     }
 
     #[test]
@@ -1624,7 +1808,10 @@ mod tests {
                 "candidates": [{
                     "content": {
                         "role": "model",
-                        "parts": [{"functionCall": {"name": "keyword_search", "args": {"keywords": ["nacos"]}}}]
+                        "parts": [{
+                            "functionCall": {"name": "keyword_search", "args": {"keywords": ["nacos"]}},
+                            "thoughtSignature": "stream_sig_1"
+                        }]
                     }
                 }]
             }),
@@ -1642,12 +1829,43 @@ mod tests {
 
         assert_eq!(accumulator.tool_calls.len(), 1);
         assert_eq!(accumulator.tool_calls[0].id, "gemini_call_1");
+        assert_eq!(accumulator.tool_calls[0].thought_signature, "stream_sig_1");
         assert_eq!(
             serde_json::from_str::<Value>(&accumulator.tool_calls[0].arguments).unwrap(),
             json!({"keywords": ["nacos"]})
         );
         assert_eq!(accumulator.input_tokens, 10);
         assert_eq!(accumulator.output_tokens, 20);
+    }
+
+    #[test]
+    fn attaches_trailing_stream_thought_signature_to_unsigned_tool_call() {
+        let mut accumulator = GeminiStreamAccumulator::default();
+        apply_gemini_stream_chunk(
+            &mut accumulator,
+            &json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"functionCall": {"name": "read_month_report", "args": {"month": "2026-10"}}}]
+                    }
+                }]
+            }),
+        );
+        apply_gemini_stream_chunk(
+            &mut accumulator,
+            &json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "", "thoughtSignature": "trailing_sig"}]
+                    }
+                }]
+            }),
+        );
+
+        assert_eq!(accumulator.tool_calls.len(), 1);
+        assert_eq!(accumulator.tool_calls[0].thought_signature, "trailing_sig");
     }
 
     #[test]

@@ -108,6 +108,7 @@ void main() {
             id: 'call-1',
             name: 'keyword_search',
             arguments: '{"keywords":["日报"]}',
+            thoughtSignature: 'sig-1',
           ),
         ],
       ),
@@ -128,7 +129,31 @@ void main() {
       'tool',
     ]);
     expect(sanitized[1].toolCalls.single.id, 'call-1');
+    expect(sanitized[1].toolCalls.single.thoughtSignature, 'sig-1');
     expect(sanitized[2].toolCallId, 'call-1');
+  });
+
+  test('memory tool call json round-trips optional thoughtSignature', () {
+    const signed = MemoryToolCallMessage(
+      id: 'gemini_call_1',
+      name: 'read_month_report',
+      arguments: '{"month":"2026-10"}',
+      thoughtSignature: 'sig_abc',
+    );
+    final signedJson = signed.toJson();
+    expect(signedJson['thoughtSignature'], 'sig_abc');
+    final decodedSigned = MemoryToolCallMessage.fromJson(signedJson);
+    expect(decodedSigned.thoughtSignature, 'sig_abc');
+
+    const unsigned = MemoryToolCallMessage(
+      id: 'call_legacy',
+      name: 'read_month_report',
+      arguments: '{"month":"2026-10"}',
+    );
+    final unsignedJson = unsigned.toJson();
+    expect(unsignedJson.containsKey('thoughtSignature'), isFalse);
+    final decodedUnsigned = MemoryToolCallMessage.fromJson(unsignedJson);
+    expect(decodedUnsigned.thoughtSignature, '');
   });
 
   test('memory sanitizer converts local and orphan tools to context', () {

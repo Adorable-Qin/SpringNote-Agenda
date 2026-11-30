@@ -1236,10 +1236,12 @@ impl SseDecode for crate::ai::AiToolCall {
         let mut var_id = <String>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_arguments = <String>::sse_decode(deserializer);
+        let mut var_thoughtSignature = <String>::sse_decode(deserializer);
         return crate::ai::AiToolCall {
             id: var_id,
             name: var_name,
             arguments: var_arguments,
+            thought_signature: var_thoughtSignature,
         };
     }
 }
@@ -2367,6 +2369,7 @@ impl flutter_rust_bridge::IntoDart for crate::ai::AiToolCall {
             self.id.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
             self.arguments.into_into_dart().into_dart(),
+            self.thought_signature.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3243,6 +3246,7 @@ impl SseEncode for crate::ai::AiToolCall {
         <String>::sse_encode(self.id, serializer);
         <String>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.arguments, serializer);
+        <String>::sse_encode(self.thought_signature, serializer);
     }
 }
 

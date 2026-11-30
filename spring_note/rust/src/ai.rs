@@ -96,6 +96,7 @@ pub struct AiToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    pub thought_signature: String,
 }
 
 #[derive(Clone, Debug)]

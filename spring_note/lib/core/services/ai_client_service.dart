@@ -1265,6 +1265,7 @@ class AiClientService {
               id: toolCall.id,
               name: toolCall.name,
               arguments: toolCall.arguments,
+              thoughtSignature: toolCall.thoughtSignature,
             ),
           )
           .toList(),

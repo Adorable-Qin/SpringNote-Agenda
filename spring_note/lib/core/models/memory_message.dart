@@ -99,22 +99,30 @@ class MemoryToolCallMessage {
     required this.id,
     required this.name,
     required this.arguments,
+    this.thoughtSignature = '',
   });
 
   final String id;
   final String name;
   final String arguments;
+  final String thoughtSignature;
 
   factory MemoryToolCallMessage.fromJson(Map<String, Object?> json) {
     return MemoryToolCallMessage(
       id: json['id']?.toString() ?? '',
       name: json['name']?.toString() ?? '',
       arguments: json['arguments']?.toString() ?? '{}',
+      thoughtSignature: json['thoughtSignature']?.toString() ?? '',
     );
   }
 
   Map<String, Object?> toJson() {
-    return {'id': id, 'name': name, 'arguments': arguments};
+    return {
+      'id': id,
+      'name': name,
+      'arguments': arguments,
+      if (thoughtSignature.isNotEmpty) 'thoughtSignature': thoughtSignature,
+    };
   }
 }
 

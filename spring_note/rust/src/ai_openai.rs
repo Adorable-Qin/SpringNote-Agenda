@@ -1087,6 +1087,7 @@ fn parse_tool_calls(message: &Value) -> Vec<AiToolCall> {
                             .and_then(Value::as_str)
                             .unwrap_or("{}")
                             .to_string(),
+                        thought_signature: String::new(),
                     })
                 })
                 .filter(|tool_call| !tool_call.id.is_empty() && !tool_call.name.is_empty())
@@ -1120,6 +1121,7 @@ fn parse_responses_function_calls(value: &Value) -> Vec<AiToolCall> {
                         .and_then(Value::as_str)
                         .unwrap_or("{}")
                         .to_string(),
+                    thought_signature: String::new(),
                 })
                 .filter(|tool_call| !tool_call.id.is_empty() && !tool_call.name.is_empty())
                 .collect()
@@ -1487,6 +1489,7 @@ impl StreamAccumulator {
                 } else {
                     tool_call.arguments.clone()
                 },
+                thought_signature: String::new(),
             })
             .collect()
     }
@@ -1960,6 +1963,7 @@ mod tests {
                         id: "call_1".to_string(),
                         name: "keyword_search".to_string(),
                         arguments: "{\"keywords\":[\"nacos\"]}".to_string(),
+                        thought_signature: String::new(),
                     }],
                 },
                 AiChatMessage {
@@ -2325,6 +2329,7 @@ mod tests {
                         id: "call_1".to_string(),
                         name: "keyword_search".to_string(),
                         arguments: "{\"keywords\":[\"nacos\"]}".to_string(),
+                        thought_signature: String::new(),
                     }],
                 },
                 AiChatMessage {

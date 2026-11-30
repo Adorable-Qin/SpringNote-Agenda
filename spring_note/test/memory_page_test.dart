@@ -1003,6 +1003,58 @@ void main() {
     // The framework asserts debug overrides are unset before tearDown runs.
     debugDefaultTargetPlatformOverride = null;
   });
+
+  testWidgets('memory tool loop preserves thoughtSignature across turns', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final conversationService = _FakeMemoryConversationService();
+    final aiClientService = _ToolLoopMemoryAiClientService();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MemoryPage(
+            localDataState: _localDataState(
+              config: AppConfig.defaults().copyWith(submitShortcut: 'enter'),
+            ),
+            conversationService: conversationService,
+            aiClientService: aiClientService,
+            searchService: const _ToolLoopMemorySearchService(),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField), '帮我总结十月月报');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+
+    for (var index = 0; index < 30; index++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      if (aiClientService.capturedTurns.length >= 2 &&
+          conversationService.savedMessages.any(
+            (message) => message.role == 'ai' && message.content == '十月月报总结完成',
+          )) {
+        break;
+      }
+    }
+
+    expect(aiClientService.capturedTurns, hasLength(2));
+    final secondTurnAssistant = aiClientService.capturedTurns[1].firstWhere(
+      (message) => message.role == 'assistant' && message.toolCalls.isNotEmpty,
+    );
+    expect(secondTurnAssistant.toolCalls.single.name, 'read_month_report');
+    expect(secondTurnAssistant.toolCalls.single.thoughtSignature, 'sig_month_1');
+
+    final persistedAssistant = conversationService.savedMessages.firstWhere(
+      (message) => message.role == 'assistant' && message.toolCalls.isNotEmpty,
+    );
+    expect(persistedAssistant.toolCalls.single.thoughtSignature, 'sig_month_1');
+  });
 }
 
 class _FakeMemoryConversationService extends MemoryConversationService {
@@ -1105,5 +1157,78 @@ class _FakeMemorySearchService extends MemorySearchService {
     required int limit,
   }) async {
     return const MemoryRecallResult(sources: [], steps: []);
+  }
+}
+
+class _ToolLoopMemoryAiClientService extends AiClientService {
+  final List<List<MemoryMessage>> capturedTurns = [];
+
+  @override
+  Stream<rust_ai.MemoryToolChatStreamEvent>? memoryToolChatStream({
+    required String appDataDir,
+    required AppConfig config,
+    required List<MemoryMessage> messages,
+    required bool thinkingEnabled,
+    required String reasoningEffort,
+  }) {
+    capturedTurns.add(List<MemoryMessage>.from(messages));
+    if (capturedTurns.length == 1) {
+      return Stream<rust_ai.MemoryToolChatStreamEvent>.value(
+        const rust_ai.MemoryToolChatStreamEvent(
+          eventType: 'done',
+          contentDelta: '',
+          reasoningDelta: '',
+          content: '',
+          reasoningContent: '先读取月报',
+          toolCalls: [
+            rust_ai.AiToolCall(
+              id: 'gemini_call_1',
+              name: 'read_month_report',
+              arguments: '{"month":"2026-10"}',
+              thoughtSignature: 'sig_month_1',
+            ),
+          ],
+          errorCode: '',
+          errorMessage: '',
+          inputTokens: 10,
+          outputTokens: 5,
+          cachedTokens: 0,
+        ),
+      );
+    }
+    return Stream<rust_ai.MemoryToolChatStreamEvent>.value(
+      const rust_ai.MemoryToolChatStreamEvent(
+        eventType: 'done',
+        contentDelta: '',
+        reasoningDelta: '',
+        content: '十月月报总结完成',
+        reasoningContent: '',
+        toolCalls: [],
+        errorCode: '',
+        errorMessage: '',
+        inputTokens: 20,
+        outputTokens: 10,
+        cachedTokens: 0,
+      ),
+    );
+  }
+}
+
+class _ToolLoopMemorySearchService extends _FakeMemorySearchService {
+  const _ToolLoopMemorySearchService();
+
+  @override
+  Future<MemoryToolExecution> executeTool({
+    required LocalDataState localDataState,
+    required String toolName,
+    required Map<String, Object?> arguments,
+    required int limit,
+  }) async {
+    return MemoryToolExecution(
+      toolName: toolName,
+      arguments: arguments,
+      content: '{"report":"October summary"}',
+      sources: const [],
+    );
   }
 }

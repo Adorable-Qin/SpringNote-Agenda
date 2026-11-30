@@ -177,15 +177,21 @@ class AiToolCall {
   final String id;
   final String name;
   final String arguments;
+  final String thoughtSignature;
 
   const AiToolCall({
     required this.id,
     required this.name,
     required this.arguments,
+    required this.thoughtSignature,
   });
 
   @override
-  int get hashCode => id.hashCode ^ name.hashCode ^ arguments.hashCode;
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      arguments.hashCode ^
+      thoughtSignature.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -194,7 +200,8 @@ class AiToolCall {
           runtimeType == other.runtimeType &&
           id == other.id &&
           name == other.name &&
-          arguments == other.arguments;
+          arguments == other.arguments &&
+          thoughtSignature == other.thoughtSignature;
 }
 
 class DailyMergeRequest {

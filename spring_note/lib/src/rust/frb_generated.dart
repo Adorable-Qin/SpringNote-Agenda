@@ -1298,12 +1298,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AiToolCall dco_decode_ai_tool_call(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return AiToolCall(
       id: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
       arguments: dco_decode_String(arr[2]),
+      thoughtSignature: dco_decode_String(arr[3]),
     );
   }
 
@@ -2157,7 +2158,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_id = sse_decode_String(deserializer);
     var var_name = sse_decode_String(deserializer);
     var var_arguments = sse_decode_String(deserializer);
-    return AiToolCall(id: var_id, name: var_name, arguments: var_arguments);
+    var var_thoughtSignature = sse_decode_String(deserializer);
+    return AiToolCall(
+      id: var_id,
+      name: var_name,
+      arguments: var_arguments,
+      thoughtSignature: var_thoughtSignature,
+    );
   }
 
   @protected
@@ -3221,6 +3228,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.id, serializer);
     sse_encode_String(self.name, serializer);
     sse_encode_String(self.arguments, serializer);
+    sse_encode_String(self.thoughtSignature, serializer);
   }
 
   @protected

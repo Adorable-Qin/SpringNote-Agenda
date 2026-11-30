@@ -443,6 +443,7 @@ class _MemoryPageState extends State<MemoryPage> {
                   id: toolCall.id,
                   name: toolCall.name,
                   arguments: toolCall.arguments,
+                  thoughtSignature: toolCall.thoughtSignature,
                 ),
               )
               .toList();

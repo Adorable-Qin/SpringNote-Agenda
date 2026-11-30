@@ -563,6 +563,7 @@ fn blocks_tool_calls(blocks: &[Value]) -> Vec<AiToolCall> {
                 .get("input")
                 .map(|input| serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()))
                 .unwrap_or_else(|| "{}".to_string()),
+            thought_signature: String::new(),
         })
         .filter(|tool_call| !tool_call.name.is_empty())
         .collect()
@@ -656,6 +657,7 @@ fn apply_claude_stream_event(
                         .unwrap_or("")
                         .to_string(),
                     arguments: String::new(),
+                    thought_signature: String::new(),
                 });
                 accumulator.block_tool_calls[index] = Some(accumulator.tool_calls.len() - 1);
             }
@@ -1284,11 +1286,13 @@ mod tests {
                         id: "toolu_01".to_string(),
                         name: "read_daily_note".to_string(),
                         arguments: "{\"date\":\"2026-07-18\"}".to_string(),
+                        thought_signature: String::new(),
                     },
                     AiToolCall {
                         id: "toolu_02".to_string(),
                         name: "get_current_date".to_string(),
                         arguments: "not json".to_string(),
+                        thought_signature: String::new(),
                     },
                 ],
             },
