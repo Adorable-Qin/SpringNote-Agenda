@@ -190,6 +190,53 @@
     const cm = editor.sourceView.inSourceMode ? editor.sourceView.cm : document.activeElement?.closest('.CodeMirror')?.CodeMirror;
     cm?.doc.changeGeneration(true);
   }
+  const searchPanel = editor.searchPanel;
+  const searchInput = document.querySelector('#search-panel-input');
+  let reopenedSearch = null;
+  searchInput.addEventListener('input', () => { reopenedSearch = null; });
+  const updateSearchIndex = searchPanel.updateIndexUI;
+  searchPanel.updateIndexUI = function () {
+    updateSearchIndex.call(this);
+    if (!this.isOpen() || reopenedSearch?.query !== searchInput.value) reopenedSearch = null;
+    if (!reopenedSearch || reopenedSearch.query !== this.searchStatus.searchText) return;
+    const { steps } = reopenedSearch;
+    reopenedSearch = null;
+    if (this.searchStatus.curSelection) {
+      for (const backwards of steps) this.highlightNext(backwards);
+    }
+  };
+  document.addEventListener('keydown', event => {
+    if (event.altKey) return;
+    const letter = event.key.toLowerCase();
+    const modifier = event.ctrlKey || event.metaKey;
+    const field = event.target instanceof Element ? event.target.closest('input, textarea') : null;
+    if (modifier && (letter === 'z' || letter === 'y') && field && !field.closest('.CodeMirror')) {
+      // Keep the browser's field history and stop the document shortcut handlers.
+      event.stopPropagation();
+      return;
+    }
+    if (modifier && (letter === 'f' || letter === 'h')) reopenedSearch = null;
+    const findNavigation = (!modifier && letter === 'f3') || (modifier && letter === 'g');
+    if (!findNavigation || event.isComposing || isComposing()) return;
+    if (field && !field.closest('#md-searchpanel, .CodeMirror')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (searchPanel.isOpen()) {
+      if (reopenedSearch?.query === searchInput.value) reopenedSearch.steps.push(event.shiftKey);
+      else searchPanel.highlightNext(event.shiftKey);
+      return;
+    }
+    const query = searchInput.value;
+    searchPanel.showPanel(false, true);
+    if (!query) return;
+    if (searchInput.value !== query) {
+      searchInput.value = query;
+      searchInput.select();
+      searchPanel.doSearch(query);
+    }
+    // Reopening restores the current match asynchronously. Replay steps once it exists.
+    reopenedSearch = { query, steps: [event.shiftKey] };
+  }, true);
   document.addEventListener('compositionstart', event => {
     if (editableEvent(event)) { closeHistoryGroup(); composing = true; clearTimeout(timer); }
   }, true);
@@ -215,6 +262,21 @@
     }, 0);
   }, true);
   document.addEventListener('input', event => { if (editableEvent(event)) schedule(); });
+  document.addEventListener('beforeinput', event => {
+    if (!event.isTrusted || event.inputType !== 'deleteByCut' ||
+        editor.sourceView.inSourceMode || !editor.writingArea.contains(event.target) ||
+        !event.target.isContentEditable || event.target.closest('.CodeMirror')) return;
+    // The browser writes the cut clipboard data before sending deleteByCut.
+    // Use the rich editor's selection deletion to keep its model and undo in sync.
+    event.preventDefault();
+    event.stopPropagation();
+    if (current.readOnly || isComposing()) return;
+    const range = editor.selection.getRangy();
+    if (!range || range.collapsed) return;
+    closeHistoryGroup();
+    editor.UserOp.backspaceHandler(editor, null, 'delSelection');
+    schedule();
+  }, true);
   document.addEventListener('paste', event => {
     window.springNoteClipboardText = event.clipboardData?.getData('text/plain') || '';
     const images = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
@@ -245,14 +307,269 @@
   });
   const changeCount = File.updateChangeCount;
   File.updateChangeCount = function (...args) { const result = changeCount.apply(this, args); if (!applying) schedule(); return result; };
+  const formattingKeys = new Map([
+    ['ctrl+b', ['inline', 'strong']], ['ctrl+i', ['inline', 'em']], ['ctrl+u', ['inline', 'underline']],
+    ['ctrl+shift+`', ['inline', 'code']], ['ctrl+shift+x', ['inline', 'del']], ['ctrl+k', ['inline', 'link']],
+    ['ctrl+shift+k', ['code']], ['ctrl+shift+q', ['quote']],
+    ['ctrl+shift+l', ['list', 'ul']], ['ctrl+shift+7', ['list', 'ol']], ['ctrl+shift+m', ['list', 'tasklist']],
+    ...Array.from({ length: 7 }, (_, level) => [`ctrl+${level}`, ['heading', level]]),
+  ]);
+
+  function sourceInlineFormat(original, from, to, leftLimit, rightLimit, value, edit) {
+    const selected = original.slice(from, to);
+    const before = original.slice(leftLimit, from), after = original.slice(to, rightLimit);
+    let [open, close] = editor.stylize.CONST.SyntaxMap[value];
+    const outsideLeft = value === 'code' ? /(`+)( ?)$/.exec(before) : null;
+    const outsideRight = value === 'code' ? /^( ?)(`+)/.exec(after) : null;
+    const inside = value === 'code'
+      ? outsideLeft && outsideRight && outsideLeft[1] === outsideRight[2] && outsideLeft[2] === outsideRight[1]
+      : before.endsWith(open) && after.startsWith(close) && (value !== 'em' ||
+        ((/\*+$/.exec(before)[0].length % 2) && (/^\*+/.exec(after)[0].length % 2)));
+    if (value !== 'link' && inside) {
+      edit(from - (outsideLeft?.[0] || open).length, from, '');
+      edit(to, to + (outsideRight?.[0] || close).length, '');
+      return;
+    }
+
+    if (value === 'code') {
+      const wrapped = /^(`+)([\s\S]*?)\1$/.exec(selected);
+      if (wrapped && wrapped[2] && !wrapped[2].startsWith('`') && !wrapped[2].endsWith('`')) {
+        const padding = wrapped[2].startsWith(' ') && wrapped[2].endsWith(' ') && !!wrapped[2].trim();
+        const size = wrapped[1].length + Number(padding);
+        edit(from, from + size, '');
+        edit(to - size, to, '');
+        return;
+      }
+      const marker = '`'.repeat((selected.match(/`+/g) || []).reduce((length, run) => Math.max(length, run.length + 1), 1));
+      const padding = /^`|`$/.test(selected) || (selected.startsWith(' ') && selected.endsWith(' ') && !!selected.trim());
+      open = marker + (padding ? ' ' : '');
+      close = (padding ? ' ' : '') + marker;
+    } else if (value !== 'link' && selected.length >= open.length + close.length &&
+               selected.startsWith(open) && selected.endsWith(close) &&
+               (value !== 'em' || ((/^\*+/.exec(selected)[0].length % 2) && (/\*+$/.exec(selected)[0].length % 2)))) {
+      edit(from, from + open.length, '');
+      edit(to - close.length, to, '');
+      return;
+    }
+    edit(from, from, open);
+    edit(to, to, close, true);
+  }
+
+  function sourceFormat(action, value) {
+    const cm = editor.sourceView.cm, doc = cm.getDoc(), selections = doc.listSelections();
+    const original = doc.getValue('\n'), edits = [], linkDestinations = new Map();
+    const index = (line, ch = 0) => doc.indexFromPos({ line, ch });
+    const edit = (from, to, text, keepBefore = false) => {
+      if (text !== original.slice(from, to)) edits.push({ from, to, text, keepBefore });
+    };
+
+    if (action === 'inline') {
+      selections.forEach((range, i) => {
+        const from = doc.indexFromPos(range.from()), to = doc.indexFromPos(range.to());
+        const previous = selections[i - 1], next = selections[i + 1];
+        const first = range.from().line, last = range.to().line;
+        const leftLimit = Math.max(index(first), previous ? doc.indexFromPos(previous.to()) : 0);
+        const rightLimit = Math.min(index(last, doc.getLine(last).length), next ? doc.indexFromPos(next.from()) : original.length);
+        if (value === 'link') {
+          const lineStart = index(first);
+          if (first === last) {
+            const links = /(?<![!\\])\[(?:\\.|[^\]\\])*\]\([ \t]*(<[^>]*>|(?:\\.|[^()\s\\]|\((?:\\.|[^()\\])*\))*)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*\)/dg;
+            for (const link of doc.getLine(first).matchAll(links)) {
+              if (from < lineStart + link.index || to > lineStart + link.index + link[0].length) continue;
+              const [start, end] = link.indices[1];
+              linkDestinations.set(i, { from: lineStart + start, to: lineStart + end, offset: 0 });
+              return;
+            }
+          } else if (/\n[ \t]*\n/.test(original.slice(from, to))) {
+            return;
+          }
+          sourceInlineFormat(original, from, to, leftLimit, rightLimit, value, edit);
+          if (from !== to) linkDestinations.set(i, { from: to, to, offset: 2 });
+        } else if (first === last) {
+          sourceInlineFormat(original, from, to, leftLimit, rightLimit, value, edit);
+        } else {
+          for (let line = first; line <= last; line++) {
+            const text = doc.getLine(line);
+            const prefix = /^(?:[ \t]*>[ \t]?)*[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?(?:#{1,6}[ \t]+)?/.exec(text)[0].length;
+            const start = Math.max(from, index(line, prefix)), end = Math.min(to, index(line, text.trimEnd().length));
+            if (start < end) sourceInlineFormat(original, start, end, Math.max(leftLimit, index(line, prefix)), Math.min(rightLimit, index(line, text.length)), value, edit);
+          }
+        }
+      });
+    } else {
+      const blocks = [];
+      for (const range of selections) {
+        const from = range.from(), to = range.to();
+        const last = to.line > from.line && to.ch === 0 ? to.line - 1 : to.line;
+        const previous = blocks.at(-1);
+        if (previous && from.line <= previous.last) previous.last = Math.max(previous.last, last);
+        else blocks.push({ first: from.line, last });
+      }
+      if (action === 'code') {
+        const fenceBlocks = [];
+        let opening;
+        for (let line = doc.firstLine(); line <= doc.lastLine(); line++) {
+          const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(doc.getLine(line));
+          if (!match) continue;
+          const [, marker, rest] = match;
+          if (!opening) {
+            if (marker[0] !== '`' || !rest.includes('`')) opening = { line, marker };
+          } else if (marker[0] === opening.marker[0] && marker.length >= opening.marker.length && !rest.trim()) {
+            fenceBlocks.push({ first: opening.line, last: line });
+            opening = null;
+          }
+        }
+        const removed = new Set();
+        for (const { first, last } of blocks) {
+          const fence = fenceBlocks.find(block => block.first <= first && last <= block.last);
+          if (fence) {
+            if (removed.has(fence)) continue;
+            removed.add(fence);
+            if (fence.last === fence.first + 1) {
+              edit(index(fence.first), index(fence.last, doc.getLine(fence.last).length), '');
+              continue;
+            }
+            edit(index(fence.first), index(fence.first + 1), '');
+            edit(index(fence.last - 1, doc.getLine(fence.last - 1).length), index(fence.last, doc.getLine(fence.last).length), '');
+          } else {
+            const from = index(first), to = index(last, doc.getLine(last).length);
+            const backticks = original.slice(from, to).match(/`+/g) || [];
+            const marker = '`'.repeat(backticks.reduce((length, run) => Math.max(length, run.length + 1), 3));
+            edit(from, from, `${marker}\n`);
+            edit(to, to, `\n${marker}`, true);
+          }
+        }
+      } else {
+        const pattern = action === 'quote' ? /^>[ \t]?/ : action === 'heading' ? /^#{1,6}(?:[ \t]+|$)/ : /^(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?/;
+        const listType = prefix => /\[[ xX]\]/.test(prefix) ? 'tasklist' : /^\d/.test(prefix) ? 'ol' : 'ul';
+        for (const { first, last } of blocks) {
+          const lines = [];
+          for (let line = first; line <= last; line++) {
+            const text = doc.getLine(line);
+            const base = (action === 'quote' ? /^[ \t]*/ : /^(?:[ \t]*>[ \t]?)*[ \t]*/).exec(text)[0].length;
+            const content = text.slice(base);
+            const prefix = pattern.exec(content)?.[0] || '';
+            lines.push({ line, base, content, prefix });
+          }
+          const toggleOff = action !== 'heading' && lines.some(({ prefix }) => prefix) && lines.every(({ content, prefix }) => !content ||
+            (prefix && (action === 'quote' || listType(prefix) === value)));
+          const numbers = new Map();
+          for (const { line, base, content, prefix } of lines) {
+            if (!content && first !== last && action !== 'quote') continue;
+            let replacement = '';
+            if (action === 'heading') replacement = value ? `${'#'.repeat(value)} ` : '';
+            else if (action === 'quote' && !toggleOff) replacement = prefix || (content || first === last ? '> ' : '>');
+            else if (action === 'list' && !toggleOff) {
+              const number = (numbers.get(base) || 0) + 1;
+              numbers.set(base, number);
+              if (value === 'ol') replacement = `${number}. `;
+              else if (value === 'tasklist') replacement = prefix && listType(prefix) === value ? prefix : '- [ ] ';
+              else replacement = '- ';
+            }
+            edit(index(line, base), index(line, base + prefix.length), replacement);
+            if (action === 'heading' && !value && prefix) {
+              const body = content.slice(prefix.length);
+              const closing = /(?:^[ \t]*|[ \t]+)#+[ \t]*$/.exec(body);
+              if (closing) edit(index(line, base + prefix.length + closing.index), index(line, base + content.length), '');
+            }
+          }
+        }
+      }
+    }
+
+    if (!edits.length && !linkDestinations.size) return;
+    edits.sort((a, b) => a.from - b.from || a.to - b.to || Number(a.keepBefore) - Number(b.keepBefore));
+    // Anchor and head stay inside added syntax, including for backward selections.
+    const remap = position => {
+      let offset = 0;
+      for (const { from, to, text, keepBefore } of edits) {
+        if (position < from || (position === from && keepBefore)) break;
+        if (position < to) return from + offset + text.length;
+        offset += text.length - (to - from);
+      }
+      return position + offset;
+    };
+    const mapped = selections.map(({ anchor, head }, i) => {
+      const destination = linkDestinations.get(i);
+      if (destination) {
+        return { anchor: remap(destination.from) + destination.offset, head: remap(destination.to) + destination.offset };
+      }
+      return { anchor: remap(doc.indexFromPos(anchor)), head: remap(doc.indexFromPos(head)) };
+    });
+    const primary = selections.findIndex(({ head }) => CodeMirror.cmpPos(head, doc.getCursor('head')) === 0);
+    cm.operation(() => {
+      if (edits.length) doc.changeGeneration(true);
+      if (action === 'code') {
+        // CodeMirror gives each multiline insertion its own undo entry.
+        const start = edits[0].from, replacement = [];
+        let end = start;
+        for (const { from, to, text } of edits) {
+          replacement.push(original.slice(end, from), text);
+          end = to;
+        }
+        doc.replaceRange(replacement.join(''), doc.posFromIndex(start), doc.posFromIndex(end), 'format');
+      } else {
+        for (const { from, to, text } of edits.reverse()) doc.replaceRange(text, doc.posFromIndex(from), doc.posFromIndex(to), 'format');
+      }
+      doc.setSelections(mapped.map(({ anchor, head }) => ({ anchor: doc.posFromIndex(anchor), head: doc.posFromIndex(head) })), primary);
+      if (edits.length) doc.changeGeneration(true);
+    });
+  }
+
+  function richLink() {
+    function selectedLink() {
+      const range = editor.selection.getRangy();
+      if (!range) return null;
+      const link = editor.getJQueryElem(range.startContainer).closest('[md-inline="link"], [md-inline="reflink"], [md-inline="autolink"]')[0];
+      return link?.contains(range.endContainer) ? link : null;
+    }
+    function selectDestination(link) {
+      const destination = link.querySelector('.md-url');
+      if (!destination) return;
+      link.classList.add('md-expand');
+      const range = editor.selection.rangy.createRange();
+      const opening = destination.previousElementSibling;
+      const openingText = opening?.textContent || '';
+      // The browser can put the first URL text next to the opening delimiter until the editor renders it.
+      if (!destination.textContent && openingText.startsWith('](') && openingText.length > 2) {
+        range.moveToBookmark({ containerNode: opening, start: 2, end: openingText.length });
+      } else {
+        range.selectNodeContents(destination);
+      }
+      if (!range.collapsed) editor.selection.deRange(range);
+      editor.selection.setRange(range, true);
+    }
+
+    const link = selectedLink();
+    if (link) {
+      selectDestination(link);
+      return;
+    }
+    const documentId = current.id;
+    editor.stylize.toggleStyle('link');
+    // The link URL element is available after the editor finishes rendering.
+    setTimeout(() => {
+      if (current.id !== documentId || current.readOnly || isComposing() || !editor.writingArea.contains(document.activeElement)) return;
+      const inserted = selectedLink();
+      if (inserted?.querySelector('a')?.textContent) selectDestination(inserted);
+    }, 0);
+  }
+
   function command(action, value) {
     if (isComposing() || (current.readOnly && action !== 'source' && action !== 'find')) return;
     if (action === 'undo' || action === 'redo') ClientCommand[action]();
-    if (action === 'inline') editor.stylize.toggleStyle(value);
-    if (action === 'heading') editor.stylize.changeBlock(value ? `header${value}` : 'paragraph');
-    if (action === 'code') editor.stylize.toggleFences();
-    if (action === 'quote') editor.stylize.toggleIndent('blockquote');
-    if (action === 'list') editor.stylize.toggleIndent(value);
+    if (editor.sourceView.inSourceMode && ['inline', 'heading', 'code', 'quote', 'list'].includes(action)) {
+      sourceFormat(action, value);
+    } else {
+      if (action === 'inline') {
+        if (value === 'link') richLink();
+        else editor.stylize.toggleStyle(value);
+      }
+      if (action === 'heading') editor.stylize.changeBlock(value ? `header${value}` : 'paragraph');
+      if (action === 'code') editor.stylize.toggleFences();
+      if (action === 'quote') editor.stylize.toggleIndent('blockquote');
+      if (action === 'list') editor.stylize.toggleIndent(value);
+    }
     if (action === 'source') File.toggleSourceMode();
     if (action === 'find') editor.searchPanel.showPanel();
     updateToolbar();
@@ -260,16 +577,25 @@
   }
   for (const [shortcut, action, value] of [
     ['ctrl+z', 'undo'], ['ctrl+y', 'redo'], ['ctrl+shift+z', 'redo'],
-    ['ctrl+b', 'inline', 'strong'], ['ctrl+i', 'inline', 'em'], ['ctrl+u', 'inline', 'underline'],
-    ['ctrl+shift+k', 'code'], ['ctrl+shift+q', 'quote'], ['ctrl+shift+`', 'inline', 'code'],
-    ['ctrl+shift+l', 'list', 'ul'], ['ctrl+shift+m', 'list', 'task'], ['ctrl+/', 'source'],
-    ['ctrl+f', 'find'], ...Array.from({ length: 7 }, (_, n) => [`ctrl+${n}`, 'heading', n]),
+    ['ctrl+/', 'source'], ['ctrl+f', 'find'],
   ]) {
     // Some browser-host commands are already registered by the original editor.
     // Replace that binding so one keypress runs exactly one command.
     key.unbind(shortcut, 'all');
     key(shortcut, () => { command(action, value); return false; });
   }
+  for (const shortcut of formattingKeys.keys()) key.unbind(shortcut, 'all');
+  document.addEventListener('keydown', event => {
+    if (!event.ctrlKey || event.altKey || event.metaKey || event.isComposing || !(event.target instanceof Element) || !editableEvent(event)) return;
+    if (event.target.closest('input, textarea') && !event.target.closest('.CodeMirror')) return;
+    // Use the physical digit and backquote codes when Shift changes event.key.
+    const name = /^Digit[0-9]$/.test(event.code) ? event.code.at(-1) : event.code === 'Backquote' ? '`' : event.key.toLowerCase();
+    const format = formattingKeys.get(`ctrl+${event.shiftKey ? 'shift+' : ''}${name}`);
+    if (!format) return;
+    event.preventDefault();
+    event.stopPropagation();
+    command(...format);
+  }, true);
   key('ctrl+s', () => { flush(); return false; });
   const toolbar = document.createElement('nav'); toolbar.id = 'editor-toolbar';
   toolbar.setAttribute('role', 'toolbar');

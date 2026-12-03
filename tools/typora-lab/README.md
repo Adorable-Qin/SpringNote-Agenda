@@ -22,15 +22,20 @@
 
 | 操作 | 快捷键 |
 | --- | --- |
+| 剪切 / 复制 / 粘贴 | Ctrl+X、Shift+Delete / Ctrl+C / Ctrl+V |
 | 撤销 / 重做 | Ctrl+Z / Ctrl+Y、Ctrl+Shift+Z |
 | 加粗 / 斜体 / 下划线 | Ctrl+B / Ctrl+I / Ctrl+U |
+| 删除线 / 插入链接 | Ctrl+Shift+X / Ctrl+K |
 | 1–6 级标题 / 正文 | Ctrl+1…6 / Ctrl+0 |
 | 代码块 / 引用 | Ctrl+Shift+K / Ctrl+Shift+Q |
-| 无序列表 / 任务列表 | Ctrl+Shift+L / Ctrl+Shift+M |
+| 无序列表 / 有序列表 / 任务列表 | Ctrl+Shift+L / Ctrl+Shift+7 / Ctrl+Shift+M |
 | 行内代码 | Ctrl+Shift+` |
-| 源码模式 / 查找 | Ctrl+/ / Ctrl+F |
+| 源码模式 / 查找 / 替换 | Ctrl+/ / Ctrl+F / Ctrl+H |
+| 下一个 / 上一个查找结果 | F3、Ctrl+G / Shift+F3、Ctrl+Shift+G |
 | 列表续行 / 缩进 / 退缩进 | Enter / Tab / Shift+Tab |
 | 立即同步 | Ctrl+S |
+
+格式快捷键可在实时正文和源码模式使用。查找和替换输入框拥有各自的撤销和重做历史。
 
 ## 重建与验证
 

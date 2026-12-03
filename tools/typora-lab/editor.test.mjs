@@ -161,6 +161,101 @@ test('code block IME, repeated snapshots and caret remain stable', async () => {
   await page.keyboard.press('Control+z'); await settle();
   assert.doesNotMatch((await snapshot()).text, /!/);
 });
+test('rich formatting keys create a link, strikethrough, numbered list and task list', async () => {
+  const text = '测试正文';
+  await boot(text, 0);
+  const cases = [
+    ['Control+Shift+x', '~~测试正文~~'],
+    ['Control+k', '[测试正文]()'],
+    ['Control+Shift+Digit7', '1. 测试正文'],
+    ['Control+Shift+m', '- [ ] 测试正文'],
+  ];
+  for (const [shortcut, expected] of cases) {
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press(shortcut);
+    await page.waitForFunction(expected => host.text.trim() === expected, expected);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(text => host.text.trim() === text, text);
+  }
+});
+
+test('rich link shortcut preserves the label while entering and editing the URL', async () => {
+  await boot('Link label', 0);
+  await page.keyboard.press('Control+a');
+  await page.keyboard.press('Control+k');
+  await page.keyboard.insertText('https://one.example');
+  await page.waitForFunction(() => host.text.trim() === '[Link label](https://one.example)');
+
+  await page.keyboard.press('Control+Home');
+  for (let index = 0; index < 3; index++) await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Control+k');
+  await page.keyboard.insertText('https://two.example/path?x=1&y=2');
+  await page.waitForFunction(() => host.text.trim() === '[Link label](https://two.example/path?x=1&y=2)');
+});
+
+test('source formatting keys write Markdown and undo as a single edit', async () => {
+  const text = '中文';
+  await boot(text);
+  await page.keyboard.press('Control+/');
+  await page.waitForFunction(() => editor.sourceView.cm.hasFocus());
+  for (const [shortcut, expected] of [
+    ['Control+b', '**中文**'], ['Control+i', '*中文*'], ['Control+u', '<u>中文</u>'],
+    ['Control+Shift+x', '~~中文~~'], ['Control+Shift+Backquote', '`中文`'],
+    ['Control+k', '[中文]()'], ['Control+2', '## 中文'], ['Control+Shift+q', '> 中文'],
+    ['Control+Shift+l', '- 中文'], ['Control+Shift+Digit7', '1. 中文'],
+    ['Control+Shift+m', '- [ ] 中文'], ['Control+Shift+k', '```\n中文\n```'],
+  ]) {
+    await page.keyboard.press('Control+End');
+    await page.keyboard.press('Shift+ArrowLeft');
+    await page.keyboard.press('Shift+ArrowLeft');
+    assert.deepEqual((await snapshot()).selection, { anchor: 2, head: 0 });
+    await page.keyboard.press(shortcut);
+    await page.waitForFunction(expected => host.text === expected, expected);
+    if (shortcut === 'Control+b') assert.deepEqual((await snapshot()).selection, { anchor: 4, head: 2 });
+    if (shortcut === 'Control+k') assert.deepEqual((await snapshot()).selection, { anchor: 5, head: 5 });
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(text => host.text === text, text);
+  }
+  await page.keyboard.press('Control+2');
+  await page.waitForFunction(() => host.text === '## 中文');
+  await page.keyboard.press('Control+0');
+  await page.waitForFunction(text => host.text === text, text);
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(() => host.text === '## 中文');
+});
+
+test('source formatting preserves link labels and handles Markdown across lines', async () => {
+  const text = 'a`b\n\n## 标题 ##\n\n[标签](https://old.example/a_(b))\n\n一段\n\n二段';
+  await boot(text, 0);
+  await page.keyboard.press('Control+/');
+  await page.waitForFunction(() => editor.sourceView.cm.hasFocus());
+  const select = (line, start, end = start) => page.evaluate(({ line, start, end }) => {
+    editor.sourceView.cm.setSelection({ line, ch: start }, { line, ch: end });
+  }, { line, start, end });
+
+  await select(0, 0, 3);
+  await page.keyboard.press('Control+Shift+Backquote');
+  await page.waitForFunction(() => host.text.startsWith('``a`b``\n'));
+  await page.keyboard.press('Control+Shift+Backquote');
+  await page.waitForFunction(text => host.text === text, text);
+
+  await select(2, 4);
+  await page.keyboard.press('Control+0');
+  await page.waitForFunction(() => host.text.split('\n')[2] === '标题');
+
+  await select(4, 2);
+  await page.keyboard.press('Control+k');
+  assert.equal(await page.evaluate(() => editor.sourceView.cm.getSelection()), 'https://old.example/a_(b)');
+  await page.keyboard.insertText('https://new.example');
+  await page.waitForFunction(() => host.text.includes('[标签](https://new.example)'));
+
+  await page.evaluate(() => editor.sourceView.cm.setSelection({ line: 8, ch: 2 }, { line: 6, ch: 0 }));
+  await page.keyboard.press('Control+b');
+  await page.waitForFunction(() => host.text.endsWith('**一段**\n\n**二段**'));
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(() => host.text.endsWith('一段\n\n二段'));
+});
+
 test('original paste handler and undo accept multiline Chinese text', async () => {
   await boot('开始');
   await page.evaluate(() => {
@@ -289,6 +384,82 @@ test('SpringNote chrome and theme contain no upstream desktop controls', async (
   await page.screenshot({ path: resolve(captures, 'editor-dark.png') });
 });
 
+test('search and replacement fields keep their own undo and redo history', async () => {
+  await boot('alpha alpha');
+  await page.keyboard.type(' bravo'); await settle();
+  await page.keyboard.press('Control+f');
+  const search = page.locator('#search-panel-input');
+  await search.fill('alpha');
+  await search.press('Control+z');
+  assert.equal(await search.inputValue(), '');
+  await search.press('Control+y');
+  assert.equal(await search.inputValue(), 'alpha');
+  await search.press('Control+z');
+  await search.press('Control+Shift+z');
+  assert.equal(await search.inputValue(), 'alpha');
+  assert.equal((await snapshot()).text.trim(), 'alpha alpha bravo');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+z'); await settle();
+  assert.equal((await snapshot()).text.trim(), 'alpha alpha');
+  await page.keyboard.press('Control+f');
+  await search.press('Control+y');
+  await search.press('Control+Shift+z');
+  assert.equal((await snapshot()).text.trim(), 'alpha alpha');
+
+  await page.keyboard.press('Control+h');
+  const replace = page.locator('#search-panel-replace-input');
+  await replace.fill('beta');
+  await replace.press('Control+z');
+  assert.equal(await replace.inputValue(), '');
+  await replace.press('Control+y');
+  assert.equal(await replace.inputValue(), 'beta');
+  assert.equal((await snapshot()).text.trim(), 'alpha alpha');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+y'); await settle();
+  assert.equal((await snapshot()).text.trim(), 'alpha alpha bravo');
+});
+
+test('find navigation keys move through results in rich and source modes', async () => {
+  const text = 'alpha one alpha two alpha';
+  await boot(text, 0);
+  const search = page.locator('#search-panel-input');
+  const result = page.locator('#search-panel-status');
+  for (const sourceMode of [false, true]) {
+    if (sourceMode) {
+      await page.keyboard.press('Control+/');
+      await page.keyboard.press('Control+Home');
+      await page.evaluate(() => {
+        host.readOnly = true;
+        springNoteEditor.receive({ ...host });
+      });
+    }
+    await page.keyboard.press('F3');
+    await search.fill('alpha'); await settle();
+    assert.equal(await result.textContent(), '1 / 3');
+    for (const [shortcut, expected] of [['F3', '2 / 3'], ['Shift+F3', '1 / 3'], ['Control+g', '2 / 3'], ['Control+Shift+g', '1 / 3'], ['Shift+F3', '3 / 3']]) {
+      await page.keyboard.press(shortcut);
+      assert.equal(await result.textContent(), expected);
+    }
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('F3');
+    await page.waitForFunction(() => document.querySelector('#search-panel-status').textContent === '1 / 3');
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => {
+      // Both keydowns arrive before the renderer recomputes the search results.
+      const pressFindNext = () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', bubbles: true, cancelable: true }));
+      pressFindNext();
+      pressFindNext();
+    });
+    await page.waitForFunction(() => document.querySelector('#search-panel-status').textContent === '3 / 3');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Shift+F3');
+    await page.waitForFunction(() => document.querySelector('#search-panel-status').textContent === '2 / 3');
+    await search.fill('');
+    await page.keyboard.press('Escape');
+  }
+  assert.equal((await snapshot()).text, text);
+});
+
 test('navigation commit waits for the final Chinese input and host acknowledgement', async () => {
   await boot('正文');
   await page.evaluate(async () => {
@@ -305,4 +476,21 @@ test('navigation commit waits for the final Chinese input and host acknowledgeme
   assert.equal(await page.evaluate(() => host.text.trim()), '正文末尾中');
   await page.keyboard.press('Control+z'); await settle();
   assert.equal((await snapshot()).text.trim(), '正文末尾');
+});
+
+test('rich cut writes the clipboard, deletes the selection and supports undo', async () => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await boot('hello remaining\n\nSecond paragraph', 0);
+  for (const shortcut of ['Control+x', 'Shift+Delete']) {
+    await page.keyboard.press('Control+Home');
+    for (let index = 0; index < 'hello '.length; index++) await page.keyboard.press('Shift+ArrowRight');
+    await page.evaluate(() => navigator.clipboard.writeText('previous clipboard'));
+    await page.keyboard.press(shortcut);
+    await page.waitForFunction(() => host.text.trim() === 'remaining\n\nSecond paragraph');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'hello ');
+    assert.deepEqual((await snapshot()).selection, { anchor: 0, head: 0 });
+
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => host.text.trim() === 'hello remaining\n\nSecond paragraph');
+  }
 });

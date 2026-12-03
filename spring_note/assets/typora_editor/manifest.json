@@ -4,8 +4,8 @@
   "files": {
     "adapter.js": {
       "asset": "a3933d8ad6855305d6d443d2.js",
-      "sha256": "1924303c09a2a6c37489b5994e06283a756ab1c10ff77f0da1e55c98c5955623",
-      "bytes": 17987
+      "sha256": "440468100271aa8b3df3bbeb42b7bd0db8b0656659b4c433e4aef3eee309d452",
+      "bytes": 34922
     },
     "appsrc/editor/EmojiSearchMap.js": {
       "asset": "77d9fb101e65b5e80b25efbe.js",
